@@ -1,0 +1,128 @@
+# Monitor de fora: a cada 5 minutos o GitHub abre o link único e, se o site
+# ou o login (Supabase) não responder, manda WhatsApp pelo CallMeBot. Avisa uma
+# vez quando cai e uma vez quando volta, sem repetir a cada rodada.
+#
+# Segredos (Settings › Secrets and variables › Actions), nunca no código:
+#   MONITOR_WHATSAPP   uma linha por pessoa: número com DDI, espaço, a chave que
+#                      o CallMeBot mandou para AQUELE número. Ex.:
+#                        +5518999999999 1234567
+#                        +5518888888888 7654321
+#   MONITOR_SUPABASE_PUBLISHABLE_KEY   opcional: com ela, confere o login de verdade
+#
+# Teste: Actions › «Monitor do site» › Run workflow › marcar «teste».
+# O agendamento do GitHub pode atrasar alguns minutos em horário de pico.
+name: Monitor do site
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      teste:
+        description: 'Mandar uma mensagem de teste no WhatsApp'
+        type: boolean
+        default: false
+
+concurrency:
+  group: monitor-site
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  checar:
+    name: Checar o site
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SITE: https://gestaodeacordos.bookplay.com.br
+      CHAVE_SUPABASE: ${{ secrets.MONITOR_SUPABASE_PUBLISHABLE_KEY }}
+      WHATS_CONTATOS: ${{ secrets.MONITOR_WHATSAPP }}
+      TESTE: ${{ github.event_name == 'workflow_dispatch' && inputs.teste }}
+
+    steps:
+      - name: Estado da rodada anterior
+        uses: actions/cache/restore@v4
+        with:
+          path: .monitor
+          key: monitor-site-${{ github.run_id }}
+          restore-keys: monitor-site-
+
+      - name: Checar e avisar
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p .monitor
+          anterior=$(cat .monitor/estado 2>/dev/null || echo ok)
+          desde=$(cat .monitor/desde 2>/dev/null || echo '')
+          agora=$(TZ=America/Sao_Paulo date '+%d/%m às %H:%M')
+
+          enviar() {
+            local enviados=0 numero chave
+            while read -r numero chave _; do
+              [ -n "$numero" ] && [ -n "$chave" ] || continue
+              curl -sS -G --max-time 30 -o /dev/null -w "CallMeBot respondeu %{http_code}\n" \
+                https://api.callmebot.com/whatsapp.php \
+                --data-urlencode "phone=$numero" \
+                --data-urlencode "text=$1" \
+                --data-urlencode "apikey=$chave" \
+                || echo '::warning::CallMeBot não respondeu'
+              enviados=$((enviados + 1))
+            done <<< "$WHATS_CONTATOS"
+            [ "$enviados" -gt 0 ] || echo "::warning::Segredo MONITOR_WHATSAPP vazio; não enviei: $1"
+          }
+
+          codigo() { curl -s -o /dev/null -w '%{http_code}' --max-time 20 "$@" || true; }
+
+          # Devolve vazio se está tudo no ar, ou o motivo da falha.
+          checar() {
+            local c
+            c=$(codigo "$SITE/")
+            [ "$c" = 200 ] || { echo "site respondeu $c"; return; }
+            if [ -n "$CHAVE_SUPABASE" ]; then
+              c=$(codigo -H "apikey: $CHAVE_SUPABASE" "$SITE/auth/v1/health")
+              [ "$c" = 200 ] || { echo "login respondeu $c"; return; }
+            else
+              # Sem a chave, 401 já prova que o caminho até o Supabase responde.
+              c=$(codigo "$SITE/auth/v1/health")
+              [ "$c" = 200 ] || [ "$c" = 401 ] || { echo "Supabase respondeu $c"; return; }
+            fi
+          }
+
+          if [ "$TESTE" = true ]; then
+            enviar "✅ Teste do monitor do Gestão de Acordos ($agora). Se chegou, os avisos estão funcionando."
+            exit 0
+          fi
+
+          # Três tentativas com 20 s entre elas, para um soluço não virar alarme.
+          motivo=''
+          for tentativa in 1 2 3; do
+            motivo=$(checar)
+            [ -z "$motivo" ] && break
+            echo "tentativa $tentativa: $motivo"
+            [ "$tentativa" -lt 3 ] && sleep 20
+          done
+
+          if [ -n "$motivo" ]; then
+            echo "FORA DO AR: $motivo" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$anterior" != fora ]; then
+              enviar "🔴 Gestão de Acordos FORA DO AR desde $agora ($motivo). Aviso de novo quando voltar. $SITE"
+              echo fora > .monitor/estado
+              echo "$agora" > .monitor/desde
+            fi
+          else
+            echo "No ar ($agora)" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$anterior" = fora ]; then
+              enviar "🟢 Gestão de Acordos VOLTOU $agora (estava fora desde $desde)."
+            fi
+            echo ok > .monitor/estado
+            rm -f .monitor/desde
+          fi
+
+      - name: Guardar o estado
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .monitor
+          key: monitor-site-${{ github.run_id }}-${{ github.run_attempt }}
